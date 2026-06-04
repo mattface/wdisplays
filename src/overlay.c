@@ -81,6 +81,11 @@ static PangoLayout *create_text_layout(struct wd_head *head,
 
 static void resize(struct wd_output *output) {
   struct wd_head *head = wd_find_head(output->state, output);
+  if (head == NULL) {
+    /* The output's name hasn't arrived yet, so we can't match it to a head.
+     * wd_redraw_overlay() will size this properly once the name is known. */
+    return;
+  }
 
   uint32_t screen_width = head->custom_mode.width;
   uint32_t screen_height = head->custom_mode.height;
@@ -166,6 +171,9 @@ void window_unmap(GtkWidget *widget, gpointer data) {
 gboolean window_draw(GtkWidget *widget, cairo_t *cr, gpointer data) {
   struct wd_output *output = data;
   struct wd_head *head = wd_find_head(output->state, output);
+  if (head == NULL) {
+    return FALSE;
+  }
 
   GtkStyleContext *style_ctx = gtk_widget_get_style_context(widget);
   GdkRGBA fg;

@@ -546,26 +546,45 @@ static const struct zwlr_output_manager_v1_listener output_manager_listener = {
   .done = output_manager_handle_done,
   .finished = noop,
 };
+/*
+ * Binds a global at the lowest of the version the compositor advertises and
+ * the version our generated protocol code actually supports. Binding at the
+ * raw advertised version is a bug: the bundled wlr protocols are all v1, so a
+ * modern compositor (which advertises much higher) would otherwise be bound at
+ * a version whose events/requests we don't implement, leading to protocol
+ * errors and a dropped connection.
+ */
+#define WD_BIND_VERSION(_advertised, _iface) \
+  ((uint32_t)(_advertised) < (uint32_t)(_iface).version \
+    ? (uint32_t)(_advertised) : (uint32_t)(_iface).version)
+
 static void registry_handle_global(void *data, struct wl_registry *registry,
     uint32_t name, const char *interface, uint32_t version) {
   struct wd_state *state = data;
 
   if (strcmp(interface, zwlr_output_manager_v1_interface.name) == 0) {
     state->output_manager = wl_registry_bind(registry, name,
-        &zwlr_output_manager_v1_interface, version);
+        &zwlr_output_manager_v1_interface,
+        WD_BIND_VERSION(version, zwlr_output_manager_v1_interface));
     zwlr_output_manager_v1_add_listener(state->output_manager,
         &output_manager_listener, state);
   } else if (strcmp(interface, zxdg_output_manager_v1_interface.name) == 0) {
+    /* Cap at 2: the zxdg_output_v1.name event we rely on to match outputs to
+     * heads is deprecated at v3, where many compositors stop sending it. */
+    uint32_t v = WD_BIND_VERSION(version, zxdg_output_manager_v1_interface);
     state->xdg_output_manager = wl_registry_bind(registry, name,
-        &zxdg_output_manager_v1_interface, version);
+        &zxdg_output_manager_v1_interface, v < 2 ? v : 2);
   } else if(strcmp(interface, zwlr_screencopy_manager_v1_interface.name) == 0) {
     state->copy_manager = wl_registry_bind(registry, name,
-        &zwlr_screencopy_manager_v1_interface, version);
+        &zwlr_screencopy_manager_v1_interface,
+        WD_BIND_VERSION(version, zwlr_screencopy_manager_v1_interface));
   } else if(strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
     state->layer_shell = wl_registry_bind(registry, name,
-        &zwlr_layer_shell_v1_interface, version);
+        &zwlr_layer_shell_v1_interface,
+        WD_BIND_VERSION(version, zwlr_layer_shell_v1_interface));
   } else if(strcmp(interface, wl_shm_interface.name) == 0) {
-    state->shm = wl_registry_bind(registry, name, &wl_shm_interface, version);
+    state->shm = wl_registry_bind(registry, name, &wl_shm_interface,
+        WD_BIND_VERSION(version, wl_shm_interface));
   }
 }
 
@@ -616,6 +635,12 @@ static void output_name(void *data, struct zxdg_output_v1 *zxdg_output_v1,
   struct wd_head *head = wd_find_head(output->state, output);
   if (head != NULL) {
     wd_ui_reset_head(head, WD_FIELD_NAME);
+    /* The overlay may have been created before the name was known, in which
+     * case it couldn't be sized yet. Now that we can match it to a head,
+     * lay it out properly. */
+    if (output->overlay_window != NULL) {
+      wd_redraw_overlay(output);
+    }
   }
 }
 
