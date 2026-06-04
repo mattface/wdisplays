@@ -47,6 +47,22 @@ There are some options available by clicking the menu button on the top left:
   Turn off to reduce energy usage.
 - Overlay Screen Names: Shows big names in the corner of all screens for easy
   identification. Disable if they get in the way.
+- Save Layout…: Writes the current display configuration to a YAML file so it
+  can be reloaded later.
+
+## Saving and loading layouts
+
+Use the "Save Layout…" menu item to write the current configuration to a YAML
+file. To restore it, pass the file on the command line:
+
+```sh
+wdisplays --load layout.yaml
+```
+
+Outputs are matched to the connected displays by name, the matching values are
+loaded into the editor, and the configuration is applied automatically. The
+file is plain YAML and can be edited by hand; only the keys that are present
+are changed.
 
 # FAQ (Fervently Anticpiated Quandaries)
 

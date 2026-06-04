@@ -60,6 +60,43 @@ static int get_rotate_index(enum wl_output_transform transform) {
   return 0;
 }
 
+static const char *transform_to_str(enum wl_output_transform transform) {
+  switch (transform) {
+    case WL_OUTPUT_TRANSFORM_NORMAL:      return "normal";
+    case WL_OUTPUT_TRANSFORM_90:          return "90";
+    case WL_OUTPUT_TRANSFORM_180:         return "180";
+    case WL_OUTPUT_TRANSFORM_270:         return "270";
+    case WL_OUTPUT_TRANSFORM_FLIPPED:     return "flipped";
+    case WL_OUTPUT_TRANSFORM_FLIPPED_90:  return "flipped-90";
+    case WL_OUTPUT_TRANSFORM_FLIPPED_180: return "flipped-180";
+    case WL_OUTPUT_TRANSFORM_FLIPPED_270: return "flipped-270";
+  }
+  return "normal";
+}
+
+static bool parse_transform(const char *s, enum wl_output_transform *out) {
+  static const struct {
+    const char *name;
+    enum wl_output_transform transform;
+  } map[] = {
+    { "normal",      WL_OUTPUT_TRANSFORM_NORMAL },
+    { "90",          WL_OUTPUT_TRANSFORM_90 },
+    { "180",         WL_OUTPUT_TRANSFORM_180 },
+    { "270",         WL_OUTPUT_TRANSFORM_270 },
+    { "flipped",     WL_OUTPUT_TRANSFORM_FLIPPED },
+    { "flipped-90",  WL_OUTPUT_TRANSFORM_FLIPPED_90 },
+    { "flipped-180", WL_OUTPUT_TRANSFORM_FLIPPED_180 },
+    { "flipped-270", WL_OUTPUT_TRANSFORM_FLIPPED_270 },
+  };
+  for (size_t i = 0; i < G_N_ELEMENTS(map); i++) {
+    if (g_strcmp0(s, map[i].name) == 0) {
+      *out = map[i].transform;
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool has_changes(const struct wd_state *state) {
   g_autoptr(GList) forms = gtk_container_get_children(GTK_CONTAINER(state->stack));
   for (GList *form_iter = forms; form_iter != NULL; form_iter = form_iter->next) {
@@ -1240,6 +1277,263 @@ static void overlay_selected(GSimpleAction *action, GVariant *param, gpointer da
   }
 }
 
+static gchar *build_layout_yaml(struct wd_state *state) {
+  GString *out = g_string_new("# wdisplays monitor layout\n");
+  g_string_append(out, "outputs:\n");
+
+  g_autoptr(GList) forms = gtk_container_get_children(GTK_CONTAINER(state->stack));
+  for (GList *form_iter = forms; form_iter != NULL; form_iter = form_iter->next) {
+    struct wd_head_config cfg = {0};
+    fill_output_from_form(&cfg, GTK_WIDGET(form_iter->data));
+    const struct wd_head *head = cfg.head;
+
+    g_autofree gchar *name_esc = g_strescape(head->name, NULL);
+    g_string_append_printf(out, "  - name: \"%s\"\n", name_esc);
+    if (head->description != NULL) {
+      g_autofree gchar *desc_esc = g_strescape(head->description, NULL);
+      g_string_append_printf(out, "    description: \"%s\"\n", desc_esc);
+    }
+    g_string_append_printf(out, "    enabled: %s\n", cfg.enabled ? "true" : "false");
+    g_string_append(out, "    mode:\n");
+    g_string_append_printf(out, "      width: %d\n", cfg.width);
+    g_string_append_printf(out, "      height: %d\n", cfg.height);
+    g_string_append_printf(out, "      refresh: %.3f\n", cfg.refresh / 1000.);
+    g_string_append(out, "    position:\n");
+    g_string_append_printf(out, "      x: %d\n", cfg.x);
+    g_string_append_printf(out, "      y: %d\n", cfg.y);
+    g_string_append_printf(out, "    scale: %.4g\n", cfg.scale);
+    g_string_append_printf(out, "    transform: %s\n", transform_to_str(cfg.transform));
+  }
+  return g_string_free(out, FALSE);
+}
+
+static void save_layout_selected(GSimpleAction *action, GVariant *param, gpointer data) {
+  struct wd_state *state = data;
+  GtkWindow *parent = gtk_application_get_active_window(GTK_APPLICATION(g_application_get_default()));
+  GtkWidget *dialog = gtk_file_chooser_dialog_new("Save Layout", parent,
+      GTK_FILE_CHOOSER_ACTION_SAVE,
+      "_Cancel", GTK_RESPONSE_CANCEL,
+      "_Save", GTK_RESPONSE_ACCEPT,
+      NULL);
+  GtkFileChooser *chooser = GTK_FILE_CHOOSER(dialog);
+  gtk_file_chooser_set_do_overwrite_confirmation(chooser, TRUE);
+  gtk_file_chooser_set_current_name(chooser, "layout.yaml");
+
+  if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
+    g_autofree gchar *filename = gtk_file_chooser_get_filename(chooser);
+    g_autofree gchar *contents = build_layout_yaml(state);
+    GError *error = NULL;
+    if (!g_file_set_contents(filename, contents, -1, &error)) {
+      g_autofree gchar *msg = g_strdup_printf("Couldn't save layout: %s", error->message);
+      wd_ui_show_error(state, msg);
+      g_error_free(error);
+    }
+  }
+  gtk_widget_destroy(dialog);
+}
+
+/* Path passed on the command line via --load; applied once heads are known. */
+static char *opt_layout_file = NULL;
+
+enum layout_entry_fields {
+  L_ENABLED   = 1 << 0,
+  L_WIDTH     = 1 << 1,
+  L_HEIGHT    = 1 << 2,
+  L_REFRESH   = 1 << 3,
+  L_X         = 1 << 4,
+  L_Y         = 1 << 5,
+  L_SCALE     = 1 << 6,
+  L_TRANSFORM = 1 << 7,
+};
+
+struct layout_entry {
+  gchar *name;
+  unsigned fields;
+  bool enabled;
+  int width, height, refresh; // refresh in mHz
+  int x, y;
+  double scale;
+  enum wl_output_transform transform;
+};
+
+static void free_layout_entry(gpointer data) {
+  struct layout_entry *entry = data;
+  g_free(entry->name);
+  g_free(entry);
+}
+
+static gchar *yaml_unquote(const gchar *val) {
+  size_t len = strlen(val);
+  if (len >= 2 && val[0] == '"' && val[len - 1] == '"') {
+    g_autofree gchar *inner = g_strndup(val + 1, len - 2);
+    return g_strcompress(inner);
+  }
+  return g_strdup(val);
+}
+
+/*
+ * Parses a layout YAML file (as written by build_layout_yaml) into a list of
+ * layout_entry. Tolerant of hand edits: nesting is ignored and only the keys
+ * we recognize are read. Returns NULL and sets error if the file can't be read.
+ */
+static GPtrArray *parse_layout_yaml(const char *path, GError **error) {
+  g_autofree gchar *contents = NULL;
+  if (!g_file_get_contents(path, &contents, NULL, error)) {
+    return NULL;
+  }
+
+  GPtrArray *entries = g_ptr_array_new_with_free_func(free_layout_entry);
+  g_auto(GStrv) lines = g_strsplit(contents, "\n", -1);
+  struct layout_entry *cur = NULL;
+
+  for (gchar **lp = lines; *lp != NULL; lp++) {
+    gchar *line = g_strchomp(*lp);
+    gchar *key = line;
+    while (*key == ' ' || *key == '\t') key++;
+    if (*key == '\0' || *key == '#') {
+      continue;
+    }
+    bool new_entry = false;
+    if (*key == '-') {
+      new_entry = true;
+      key++;
+      while (*key == ' ' || *key == '\t') key++;
+    }
+    gchar *colon = strchr(key, ':');
+    if (colon == NULL) {
+      continue;
+    }
+    *colon = '\0';
+    g_strchomp(key);
+    gchar *val = colon + 1;
+    while (*val == ' ' || *val == '\t') val++;
+
+    if (new_entry) {
+      cur = g_new0(struct layout_entry, 1);
+      cur->scale = 1.0;
+      g_ptr_array_add(entries, cur);
+    }
+    if (cur == NULL) {
+      continue; // top-level keys such as "outputs:"
+    }
+
+    if (g_strcmp0(key, "name") == 0) {
+      g_free(cur->name);
+      cur->name = yaml_unquote(val);
+    } else if (g_strcmp0(key, "enabled") == 0) {
+      cur->enabled = g_strcmp0(val, "true") == 0;
+      cur->fields |= L_ENABLED;
+    } else if (g_strcmp0(key, "width") == 0) {
+      cur->width = g_ascii_strtoll(val, NULL, 10);
+      cur->fields |= L_WIDTH;
+    } else if (g_strcmp0(key, "height") == 0) {
+      cur->height = g_ascii_strtoll(val, NULL, 10);
+      cur->fields |= L_HEIGHT;
+    } else if (g_strcmp0(key, "refresh") == 0) {
+      cur->refresh = g_ascii_strtod(val, NULL) * 1000. + 0.5;
+      cur->fields |= L_REFRESH;
+    } else if (g_strcmp0(key, "x") == 0) {
+      cur->x = g_ascii_strtoll(val, NULL, 10);
+      cur->fields |= L_X;
+    } else if (g_strcmp0(key, "y") == 0) {
+      cur->y = g_ascii_strtoll(val, NULL, 10);
+      cur->fields |= L_Y;
+    } else if (g_strcmp0(key, "scale") == 0) {
+      cur->scale = g_ascii_strtod(val, NULL);
+      cur->fields |= L_SCALE;
+    } else if (g_strcmp0(key, "transform") == 0) {
+      g_autofree gchar *tval = yaml_unquote(val);
+      if (parse_transform(tval, &cur->transform)) {
+        cur->fields |= L_TRANSFORM;
+      }
+    }
+    // "mode", "position", "description" carry no value of interest here
+  }
+
+  return entries;
+}
+
+/*
+ * Loads a layout file, matches its outputs to the connected heads by name,
+ * populates the forms, and applies the result.
+ */
+static void load_layout_into_forms(struct wd_state *state, const char *path) {
+  GError *error = NULL;
+  GPtrArray *entries = parse_layout_yaml(path, &error);
+  if (entries == NULL) {
+    g_autofree gchar *msg = g_strdup_printf("Couldn't load layout: %s", error->message);
+    fprintf(stderr, "%s\n", msg);
+    wd_ui_show_error(state, msg);
+    g_error_free(error);
+    return;
+  }
+
+  int matched = 0;
+  g_autoptr(GList) forms = gtk_container_get_children(GTK_CONTAINER(state->stack));
+  for (GList *form_iter = forms; form_iter != NULL; form_iter = form_iter->next) {
+    GtkWidget *form = GTK_WIDGET(form_iter->data);
+    const struct wd_head *head = g_object_get_data(G_OBJECT(form), "head");
+    GtkBuilder *builder = GTK_BUILDER(g_object_get_data(G_OBJECT(form), "builder"));
+
+    for (guint i = 0; i < entries->len; i++) {
+      const struct layout_entry *e = g_ptr_array_index(entries, i);
+      if (g_strcmp0(head->name, e->name) != 0) {
+        continue;
+      }
+      matched++;
+
+      if (e->fields & L_ENABLED) {
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(
+              gtk_builder_get_object(builder, "enabled")), e->enabled);
+      }
+      if (e->fields & (L_WIDTH | L_HEIGHT | L_REFRESH)) {
+        GtkSpinButton *width = GTK_SPIN_BUTTON(gtk_builder_get_object(builder, "width"));
+        GtkSpinButton *height = GTK_SPIN_BUTTON(gtk_builder_get_object(builder, "height"));
+        GtkSpinButton *refresh = GTK_SPIN_BUTTON(gtk_builder_get_object(builder, "refresh"));
+        int w = (e->fields & L_WIDTH) ? e->width : (int) gtk_spin_button_get_value(width);
+        int h = (e->fields & L_HEIGHT) ? e->height : (int) gtk_spin_button_get_value(height);
+        int r = (e->fields & L_REFRESH) ? e->refresh
+          : (int) (gtk_spin_button_get_value(refresh) * 1000.);
+        update_mode_entries(form, w, h, r);
+        select_mode_option(form, w, h, r);
+      }
+      if (e->fields & L_X) {
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(
+              gtk_builder_get_object(builder, "pos_x")), e->x);
+      }
+      if (e->fields & L_Y) {
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(
+              gtk_builder_get_object(builder, "pos_y")), e->y);
+      }
+      if (e->fields & L_SCALE) {
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(
+              gtk_builder_get_object(builder, "scale")), e->scale);
+      }
+      if (e->fields & L_TRANSFORM) {
+        int idx = get_rotate_index(e->transform);
+        select_rotate_option(form, GTK_WIDGET(gtk_builder_get_object(builder, ROTATE_IDS[idx])));
+        bool flipped = e->transform == WL_OUTPUT_TRANSFORM_FLIPPED
+          || e->transform == WL_OUTPUT_TRANSFORM_FLIPPED_90
+          || e->transform == WL_OUTPUT_TRANSFORM_FLIPPED_180
+          || e->transform == WL_OUTPUT_TRANSFORM_FLIPPED_270;
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(
+              gtk_builder_get_object(builder, "flipped")), flipped);
+      }
+      update_sensitivity(form);
+      break;
+    }
+  }
+  g_ptr_array_free(entries, TRUE);
+
+  if (matched == 0) {
+    wd_ui_show_error(state,
+        "No outputs in the layout file matched the connected displays.");
+    return;
+  }
+  update_ui(state);
+  apply_state(state);
+}
+
 static void activate(GtkApplication* app, gpointer user_data) {
   GdkDisplay *gdk_display = gdk_display_get_default();
   if (!GDK_IS_WAYLAND_DISPLAY(gdk_display)) {
@@ -1329,6 +1623,10 @@ static void activate(GtkApplication* app, gpointer user_data) {
   g_signal_connect(overlay_action, "activate", G_CALLBACK(overlay_selected), state);
   g_action_map_add_action(G_ACTION_MAP(main_actions), G_ACTION(overlay_action));
 
+  GSimpleAction *save_layout_action = g_simple_action_new("save-layout", NULL);
+  g_signal_connect(save_layout_action, "activate", G_CALLBACK(save_layout_selected), state);
+  g_action_map_add_action(G_ACTION_MAP(main_actions), G_ACTION(save_layout_action));
+
   /* first child of GtkInfoBar is always GtkRevealer */
   g_autoptr(GList) info_children = gtk_container_get_children(GTK_CONTAINER(state->info_bar));
   g_signal_connect(info_children->data, "notify::child-revealed", G_CALLBACK(info_bar_animation_done), state);
@@ -1365,11 +1663,34 @@ static void activate(GtkApplication* app, gpointer user_data) {
   gtk_application_add_window(app, GTK_WINDOW(window));
   gtk_widget_show_all(window);
   g_object_unref(builder);
+
+  if (opt_layout_file != NULL) {
+    load_layout_into_forms(state, opt_layout_file);
+  }
 }
 // END GLOBAL CALLBACKS
 
+static gint handle_local_options(GApplication *app, GVariantDict *options,
+    gpointer data) {
+  const gchar *file = NULL;
+  if (g_variant_dict_lookup(options, "load", "^&ay", &file)) {
+    g_free(opt_layout_file);
+    opt_layout_file = g_strdup(file);
+  }
+  return -1; // continue with the default processing (activation)
+}
+
 int main(int argc, char *argv[]) {
   GtkApplication *app = gtk_application_new("org.swaywm.sway-outputs", G_APPLICATION_FLAGS_NONE);
+
+  const GOptionEntry option_entries[] = {
+    { "load", 'l', 0, G_OPTION_ARG_FILENAME, NULL,
+      "Load and apply a saved monitor layout (YAML)", "FILE" },
+    { NULL }
+  };
+  g_application_add_main_option_entries(G_APPLICATION(app), option_entries);
+  g_signal_connect(app, "handle-local-options", G_CALLBACK(handle_local_options), NULL);
+
   g_signal_connect(app, "activate", G_CALLBACK(activate), NULL);
   int status = g_application_run(G_APPLICATION(app), argc, argv);
   g_object_unref(app);
